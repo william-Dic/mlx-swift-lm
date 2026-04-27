@@ -173,7 +173,13 @@ public enum MediaProcessing {
             context.render(
                 image, toBitmap: ptr.baseAddress!, rowBytes: bytesPerRow, bounds: image.extent,
                 format: format, colorSpace: colorSpace)
-            context.clearCaches()
+            // Patched (general_instinct_mobile fork): removed `context.clearCaches()`.
+            // Running it after every preprocess evicted compiled CIKernels (linear→sRGB
+            // tone curve, Lanczos resample) and intermediate Metal textures, forcing a
+            // recompile + realloc on the very next frame. For a real-time camera loop
+            // this dominated per-frame preprocess cost (~10–30 ms on A15). Memory is
+            // bounded by the outer capture pipeline (bufferingNewest(1) + single-flight
+            // inference), so cache growth is not a concern.
         }
 
         var array = MLXArray(data, [h, w, 4], type: Float32.self)

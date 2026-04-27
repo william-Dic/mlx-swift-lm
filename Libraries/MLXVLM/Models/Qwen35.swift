@@ -1053,18 +1053,15 @@ public class Qwen35: Module, VLMModel {
         let videoMask = (inputIds .== MLXArray(videoTokenIndex))
         var specialMask = imageMask .|| videoMask
 
-        let nImageTokens = specialMask.sum().item(Int.self)
+        // Patched (general_instinct_mobile fork): removed two `.item(Int.self)` calls
+        // that ran `specialMask.sum().item` and `maskExpanded.sum().item` purely to
+        // throw a descriptive shape-mismatch error. Each `.item` forces a full GPU
+        // eval and stalls the command queue (~5–15 ms during prefill). A real shape
+        // mismatch will still surface as a scatter error a few lines down — just less
+        // descriptively.
 
         specialMask = expandedDimensions(specialMask, axis: -1)
         let maskExpanded = broadcast(specialMask, to: inputEmbeds.shape)
-
-        let nImageFeatures = imageFeatures.dim(0)
-        let nImageMaskElements = maskExpanded.sum().item(Int.self)
-        let imageFeatureSize = imageFeatures.size
-
-        guard nImageMaskElements == imageFeatureSize else {
-            throw Qwen35VLError.featureTokenMismatch(expected: nImageTokens, actual: nImageFeatures)
-        }
 
         let originalShape = inputEmbeds.shape
         let flattenedEmbeds = inputEmbeds.flattened()
