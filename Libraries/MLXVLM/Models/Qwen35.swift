@@ -1051,34 +1051,43 @@ public class Qwen35: Module, VLMModel {
     ) throws -> (MLXArray, MLXArray) {
         let imageMask = (inputIds .== MLXArray(imageTokenIndex))
         let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        var specialMask = imageMask .|| videoMask
+        let specialMask = imageMask .|| videoMask  // (B, S)
 
-        // Patched (general_instinct_mobile fork): removed two `.item(Int.self)` calls
-        // that ran `specialMask.sum().item` and `maskExpanded.sum().item` purely to
-        // throw a descriptive shape-mismatch error. Each `.item` forces a full GPU
-        // eval and stalls the command queue (~5–15 ms during prefill). A real shape
-        // mismatch will still surface as a scatter error a few lines down — just less
-        // descriptively.
+        // Patched (general_instinct_mobile fork):
+        //  - Removed two `.item(Int.self)` validation calls that forced full GPU
+        //    syncs purely to produce descriptive error messages.
+        //  - Run nonZero on the (B, S) token-level mask instead of the (B, S, D)
+        //    broadcast version. The asArray sync now copies B*S bools (~hundreds
+        //    of bytes) instead of B*S*D bools (~megabytes on Qwen3.5 with D=2048).
+        //    Token-level positions are then expanded into the (N*D) flat-index
+        //    list on the host — a small loop, but cheap because N is the number
+        //    of image tokens (~100), not the full embedding volume.
 
-        specialMask = expandedDimensions(specialMask, axis: -1)
-        let maskExpanded = broadcast(specialMask, to: inputEmbeds.shape)
+        let tokenPositions = nonZero(specialMask.flattened().asType(.bool))
 
         let originalShape = inputEmbeds.shape
-        let flattenedEmbeds = inputEmbeds.flattened()
-        let flattenedFeatures = imageFeatures.flattened()
-        let flattenedMask = maskExpanded.flattened()
+        let D = inputEmbeds.dim(-1)
+        var flatEmbeds = inputEmbeds.flattened()
+        let flatFeatures = imageFeatures.flattened()
 
-        let indices = nonZero(flattenedMask.asType(.bool))
-
-        var result = flattenedEmbeds
-        if !indices.isEmpty && indices.count == flattenedFeatures.size {
-            let indexArray = MLXArray(indices.map { UInt32($0) })
-            result[indexArray] = flattenedFeatures
+        if !tokenPositions.isEmpty && tokenPositions.count * D == flatFeatures.size {
+            // For each True token at flattened position `p`, its embedding spans
+            // flat indices [p*D, p*D + 1, ..., p*D + D - 1] in the row-major
+            // (B, S, D) layout. Build the full index list once and scatter.
+            var absIndices: [UInt32] = []
+            absIndices.reserveCapacity(tokenPositions.count * D)
+            for tokenPos in tokenPositions {
+                let base = UInt32(tokenPos * D)
+                for d in 0 ..< D {
+                    absIndices.append(base + UInt32(d))
+                }
+            }
+            let indexArray = MLXArray(absIndices)
+            flatEmbeds[indexArray] = flatFeatures
         }
 
-        result = result.reshaped(originalShape)
-        let visualMask = specialMask.squeezed(axis: -1).asType(.bool)
-        return (result, visualMask)
+        let merged = flatEmbeds.reshaped(originalShape)
+        return (merged, specialMask.asType(.bool))
     }
 
     private func nonZero(_ mask: MLXArray) -> [Int] {
